@@ -11,12 +11,14 @@
 
 	  	Copiez les colonnes E, F.
 
-  Il fait supprimer la virgule finale de chaques colonnes.
+    Il fait supprimer la virgule finale de chaques colonnes.
 
 ce projet date de 2007. Son utilité, les données de l'intraday n'ont que quelques seconde de retard.
 
 ---------------------------------------------------------------------------------------------------------------------------------------->
 */
+
+# include <shellscalingapi.h>
 
 # include <windows.h>
 # include <commctrl.h>
@@ -51,7 +53,7 @@ static SYSTEMTIME st ;    // Mode debug : temp systeme en ms.
 static VOID LogTrace (const char * func) {
   GetLocalTime (& st) ;
   wprintf (L"[%S] %02d:%02d:%02d.%03d\n", func, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds) ;
-}
+} //*/
 // ===============================================================================
 
 // CONSTANTES
@@ -1741,19 +1743,13 @@ struct RESULTATS {
 } ;
 
 struct InstanceConfig {
-
-  // Configuration d'une instance sauvegardée dans le registre
-
-  INT index = 1 ;             // Index de l'indice dans LABELS/MNEMOS
-  INT x     = CW_USEDEFAULT ; // Position X de la fenêtre
-  INT y     = CW_USEDEFAULT ; // Position Y de la fenêtre
+  INT x ;
+  INT y ;
+  INT w ;
+  INT h ;
+  INT index ;
+  INT totalSaved ;
 } ;
-
-// FORWARD DECLARATIONS
-
-// Nécessaire car UpdateLayout() appelle ces deux fonctions définies après
-/// VOID DownloadAndDisplayImage (const wstring & mnemo, BOOL forDuree) ;
-/// static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) ;
 
 // VARIABLES GLOBALES
 
@@ -1894,87 +1890,364 @@ static VOID RegWriteDword (HKEY hKey, const wstring & name, DWORD val) {
   RegSetValueExW (hKey, name.c_str (), 0, REG_DWORD, (const BYTE *) & val, sizeof (DWORD)) ;
 }
 
-static VOID SaveInstanceConfig (VOID) {
+static INT Scale (INT px) {
 
-  // Sauvegarde la configuration de cette instance dans le registre
-  // Appelée sur WM_MOVE, CBN_SELCHANGE et WM_DESTROY (fermeture normale)
-  // NON appelée si g_deletingInstance == TRUE
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  // FONCTIONS UTILITAIRES DE MISE À L'ÉCHELLE
+  // Convertit des pixels logiques (96 DPI) en pixels physiques selon le DPI courant
+  return MulDiv (px, (INT) g_dpi, 96) ;
+}
+
+static INT PhysToLog(INT px, UINT dpiMonitor) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  // Pixels physiques → pixels logiques (96 DPI) pour un moniteur donné
+  return MulDiv (px, 96, (INT) dpiMonitor) ;
+}
+
+static INT LogToPhys (INT px, UINT dpiMonitor) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  // Pixels logiques (96 DPI) → pixels physiques pour un moniteur donné
+  return MulDiv (px, (INT) dpiMonitor, 96) ;
+}
+
+static UINT GetMonitorDpi (HMONITOR hMonitor) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  // Récupère le DPI effectif d'un moniteur (Windows 8.1+).
+  // Chargement dynamique de shcore.dll pour compatibilité Windows 7.
+  // L'IIFE statique garantit une initialisation unique thread-safe (C++11).
+
+  using Fn = HRESULT (WINAPI *) (HMONITOR, MONITOR_DPI_TYPE, UINT *, UINT *) ;
+  static Fn pFn = [] () -> Fn {
+    HMODULE h = LoadLibraryW (L"shcore.dll") ;
+    return h ? (Fn) GetProcAddress (h, "GetDpiForMonitor") : nullptr ;
+  } () ;
+
+  UINT x = 96 ;
+  UINT y = 96 ;
+  if (pFn && SUCCEEDED (pFn (hMonitor, MDT_EFFECTIVE_DPI, & x, & y)))
+    return x ;
+  return 96 ;
+}
+
+struct FindByNameCtx {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  // RECHERCHE DE MONITEUR PAR NOM DE PÉRIPHÉRIQUE
+  //
+  //  Identifie un moniteur par son nom système (ex: "\\.\DISPLAY1").
+  //  Plus fiable que la recherche par coordonnées car invariant au DPI.
+  //  Utilisé en priorité au chargement ; la recherche par coordonnées
+  //  sert de fallback si le moniteur a été renommé ou reconfiguré.
+  LPCWSTR  szDevice ;
+  HMONITOR hFound ;
+} ;
+
+static BOOL CALLBACK FindByNameProc (HMONITOR hMon, HDC, LPRECT, LPARAM lp) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  auto * ctx = (FindByNameCtx * ) lp ;
+  MONITORINFOEXW mi = { } ;
+  mi.cbSize =  sizeof (MONITORINFOEXW) ;
+  if (GetMonitorInfoW (hMon, (MONITORINFO * ) & mi)) {
+    if (wcscmp (mi.szDevice, ctx->szDevice) == 0) {
+      ctx->hFound = hMon ;
+      return FALSE ;  // trouvé, arrêt de l'énumération
+    }
+  }
+  return TRUE ;
+}
+
+static HMONITOR FindMonitorByDeviceName (LPCWSTR szDevice) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  FindByNameCtx ctx = { szDevice, NULL } ;
+  EnumDisplayMonitors (NULL, NULL, FindByNameProc, (LPARAM) & ctx) ;
+  return ctx.hFound ;
+}
+
+static VOID RegWriteString(HKEY hKey, const wstring& name, LPCWSTR value) {
+
+  // Ajouter ces utilitaires ou utiliser les API Win32 directement :
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  RegSetValueExW (hKey, name.c_str (), 0, REG_SZ, (const BYTE * ) value, (DWORD) ((wcslen (value) + 1) * sizeof (WCHAR))) ;
+}
+
+static BOOL RegReadString (HKEY hKey, const wstring& name, LPWSTR out, DWORD maxLen) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  DWORD type = 0 ;
+  DWORD size = maxLen * sizeof (WCHAR) ;
+  return RegQueryValueExW (hKey, name.c_str (), 0, & type, (BYTE * ) out, & size) == ERROR_SUCCESS ;
+}
+
+struct FindMonitorCtx {
+  // RECHERCHE DE MONITEUR PAR COORDONNÉES LOGIQUES (fallback)
+  // Énumère tous les moniteurs et convertit logX/logY avec le DPI propre
+  // à chacun, évitant l'erreur de chercher avec le DPI du seul moniteur
+  // principal (qui peut être différent du moniteur cible).
+  INT logX ;
+  INT logY ;
+  HMONITOR hFound ;
+} ;
+
+static BOOL CALLBACK FindMonitorProc (HMONITOR hMon, HDC, LPRECT, LPARAM lp) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  auto * ctx = (FindMonitorCtx * ) lp ;
+
+  UINT dpi = GetMonitorDpi (hMon) ;
+  INT px = LogToPhys (ctx->logX, dpi) ;
+  INT py = LogToPhys (ctx->logY, dpi) ;
+
+  MONITORINFO mi = { } ;
+  mi.cbSize = sizeof (MONITORINFO) ;
+  if ( ! GetMonitorInfo (hMon, & mi))
+    return TRUE ; // continuer si échec
+
+  if (px >= mi.rcMonitor.left && px < mi.rcMonitor.right && py >= mi.rcMonitor.top  && py < mi.rcMonitor.bottom) {
+    ctx->hFound = hMon ;
+    return FALSE ;
+  }
+  return TRUE ;
+}
+
+static HMONITOR FindMonitorForLogPoint (INT logX, INT logY) {
+
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  FindMonitorCtx ctx = { logX, logY, NULL } ;
+  EnumDisplayMonitors (NULL, NULL, FindMonitorProc, (LPARAM) & ctx) ;
+  return ctx.hFound ;
+}
+
+static VOID InstanceSave (VOID) {
 
   ////   if (Debug) LogTrace (__FUNCTION__) ;
 
   HANDLE hRegMutex = AcquireRegistryMutex () ;
   HKEY hKey = OpenAppKey (KEY_WRITE) ;
-  if (hKey) {
-    wstring prefix = L"Instance" + to_wstring (g_instanceId) + L"_" ;
-    RECT rc = {} ;
-    if (g_hwnd) GetWindowRect (g_hwnd, & rc) ;
-    RegWriteDword (hKey, prefix + L"Index", (DWORD) g_currentIndex) ;
-    RegWriteDword (hKey, prefix + L"X",     (DWORD) rc.left) ;
-    RegWriteDword (hKey, prefix + L"Y",     (DWORD) rc.top) ;
-    RegCloseKey (hKey) ;
+
+  if ( ! hKey) {
+    if (Debug)
+      wprintf (L"[Error] Failed to open registry key for writing.\n") ;
+    ReleaseRegistryMutex (hRegMutex) ;
+    return ;
   }
+
+  wstring prefix = L"Instance" + to_wstring (g_instanceId) + L"_" ;
+
+  // Coordonnées physiques de l'origine de l'aire cliente
+  POINT ptClient = { 0, 0 } ;
+  if ( ! ClientToScreen (g_hwnd, & ptClient)) {
+    if (Debug)
+      wprintf (L"[Error] ClientToScreen failed.\n") ;
+    RegCloseKey (hKey) ;
+    ReleaseRegistryMutex (hRegMutex) ;
+    return ;
+  }
+
+  // Taille physique de l'aire cliente
+  RECT rcClient ;
+  GetClientRect (g_hwnd, & rcClient) ;
+  INT clientW = rcClient.right - rcClient.left ;
+  INT clientH = rcClient.bottom - rcClient.top ;
+
+  // Moniteur, ses limites et son DPI
+  HMONITOR hMonitor = MonitorFromWindow (g_hwnd, MONITOR_DEFAULTTONEAREST) ;
+  if ( ! hMonitor) {
+    if (Debug)
+      wprintf (L"[Error] MonitorFromWindow failed.\n") ;
+    RegCloseKey (hKey) ;
+    ReleaseRegistryMutex (hRegMutex) ;
+    return ;
+  }
+
+  MONITORINFOEXW miEx = { } ;
+  miEx.cbSize = sizeof (MONITORINFOEXW) ;
+  if ( ! GetMonitorInfoW (hMonitor, (MONITORINFO * ) & miEx)) {
+    if (Debug)
+      wprintf (L"[Error] GetMonitorInfoW failed.\n") ;
+    RegCloseKey (hKey) ;
+    ReleaseRegistryMutex (hRegMutex) ;
+    return ;
+  }
+
+  UINT dpiMonitor = GetMonitorDpi (hMonitor) ;
+
+  // Calcul de la grille (ancrage droit / haut)
+  INT col = ((miEx.rcWork.right - ptClient.x) + clientW / 2) / clientW ;
+  INT row = ((ptClient.y - miEx.rcWork.top)   + clientH / 2) / clientH ;
+
+  // Clamp : évite qu'une fenêtre partiellement hors écran produise
+  // une position snapée hors de la zone de travail.
+  INT maxCols = (miEx.rcWork.right - miEx.rcWork.left) / max (1, clientW) ;
+  INT maxRows = (miEx.rcWork.bottom - miEx.rcWork.top) / max (1, clientH) ;
+
+  INT col_orig = col, row_orig = row ;
+  col = max (1, min (col, maxCols));
+  row = max (0, min (row, maxRows - 1)) ;
+
+  // Position snapée de l'aire cliente (pixels physiques)
+  INT snapClientX = miEx.rcWork.right - (col * clientW) ;
+  INT snapClientY = miEx.rcWork.top + (row * clientH) ;
+
+  // Conversion en position de fenêtre (ajout des décorations)
+  DWORD dwStyle   = (DWORD) GetWindowLongW (g_hwnd, GWL_STYLE) ;
+  DWORD dwExStyle = (DWORD) GetWindowLongW (g_hwnd, GWL_EXSTYLE) ;
+
+  RECT rcWin = { snapClientX, snapClientY, snapClientX + clientW, snapClientY + clientH } ;
+  if ( ! AdjustWindowRectEx ( & rcWin, dwStyle, FALSE, dwExStyle))
+    if (Debug)
+      wprintf (L"[Warn] AdjustWindowRectEx failed, using client rect as-is.\n") ;
+
+  // Sauvegarde en pixels logiques (96 DPI)
+  RegWriteDword (hKey, prefix + L"Index", (DWORD) g_currentIndex) ;
+  RegWriteDword (hKey, prefix + L"X",     (DWORD) PhysToLog (rcWin.left, dpiMonitor)) ;
+  RegWriteDword (hKey, prefix + L"Y",     (DWORD) PhysToLog (rcWin.top,  dpiMonitor)) ;
+  RegWriteDword (hKey, prefix + L"W",     (DWORD) PhysToLog (clientW,    dpiMonitor)) ;
+  RegWriteDword (hKey, prefix + L"H",     (DWORD) PhysToLog (clientH,    dpiMonitor)) ;
+
+  // Nom du moniteur pour identification robuste au chargement
+  RegWriteString (hKey, prefix + L"Monitor", miEx.szDevice) ;
+
+  if (Debug) {
+    wprintf (L"[Save Instance %d]\n", g_instanceId) ;
+    wprintf (L"  index        = %d\n", g_currentIndex) ;
+    wprintf (L"  dpiMonitor   = %u\n", dpiMonitor) ;
+    wprintf (L"  col/row      = %d/%d (orig: %d/%d)\n", col, row, col_orig, row_orig) ;
+    wprintf (L"  client phys  = %d x %d\n", clientW, clientH) ;
+    wprintf (L"  snapClient   = (%d, %d)\n", snapClientX, snapClientY) ;
+    wprintf (L"  snapWin      = (%d, %d)\n", rcWin.left, rcWin.top) ;
+    wprintf (L"  monitor      = %s\n", miEx.szDevice) ;
+  }
+
+  RegCloseKey (hKey) ;
   ReleaseRegistryMutex (hRegMutex) ;
 }
 
-static VOID DeleteInstanceConfig (INT instanceId) {
+static InstanceConfig InstanceLoad (INT instanceId) {
 
-  // Supprime les entrées registre de cette instance
-  // Appelée lors d'une suppression volontaire — le slot est libéré
+  ////   if (Debug) LogTrace (__FUNCTION__) ;
+
+  // Sentinelle registre : valeur DWORD indiquant "non défini"
+  // 0x80000000 est évité car c'est CW_USEDEFAULT en signé.
+  // On choisit INT_MIN-1 cast en DWORD, hors de toute plage de coordonnée logique.
+
+  #define REG_CW_USEDEFAULT  0xFFFFFFFEu
+
+    InstanceConfig cfg ;
+    cfg.x = CW_USEDEFAULT ;
+    cfg.y = CW_USEDEFAULT ;
+    cfg.w = CW_USEDEFAULT ;
+    cfg.h = CW_USEDEFAULT ;
+
+    HANDLE hRegMutex = AcquireRegistryMutex () ;
+
+    HKEY hKey = OpenAppKey (KEY_READ) ;
+
+    if ( ! hKey) {
+      ReleaseRegistryMutex(hRegMutex);
+      return cfg ;
+    }
+
+    wstring prefix = L"Instance" + to_wstring (instanceId) + L"_" ;
+
+    cfg.index = (INT) RegReadDword (hKey, prefix + L"Index", 0) ;
+
+    // ── Lecture des valeurs en pixels logiques (96 DPI) ──────────────────────
+    DWORD dwX = RegReadDword (hKey, prefix + L"X", REG_CW_USEDEFAULT) ;
+    DWORD dwY = RegReadDword (hKey, prefix + L"Y", REG_CW_USEDEFAULT) ;
+    DWORD dwW = RegReadDword (hKey, prefix + L"W", REG_CW_USEDEFAULT) ;
+    DWORD dwH = RegReadDword (hKey, prefix + L"H", REG_CW_USEDEFAULT) ;
+
+    INT logX = (dwX == REG_CW_USEDEFAULT) ? (INT) CW_USEDEFAULT : (INT) dwX ;
+    INT logY = (dwY == REG_CW_USEDEFAULT) ? (INT) CW_USEDEFAULT : (INT) dwY ;
+    INT logW = (dwW == REG_CW_USEDEFAULT) ? (INT) CW_USEDEFAULT : (INT) dwW ;
+    INT logH = (dwH == REG_CW_USEDEFAULT) ? (INT) CW_USEDEFAULT : (INT) dwH ;
+
+    // Nom du moniteur sauvegardé
+    WCHAR szSavedMonitor [CCHDEVICENAME] = { 0 };
+    RegReadString (hKey, prefix + L"Monitor", szSavedMonitor, _countof (szSavedMonitor)) ;
+
+    if (logX != (INT) CW_USEDEFAULT && logY != (INT) CW_USEDEFAULT) {
+
+      HMONITOR hTarget = NULL ;
+
+      // recherche par nom de périphérique
+      if (szSavedMonitor [0])
+        hTarget = FindMonitorByDeviceName (szSavedMonitor) ;
+
+      // recherche par coordonnées logiques (fallback)
+      if ( ! hTarget) {
+        if (Debug && szSavedMonitor [0])
+          wprintf (L"Monitor '%s' not found, trying coordinates\n", szSavedMonitor) ;
+        hTarget = FindMonitorForLogPoint (logX, logY) ;
+      }
+
+      if ( ! hTarget) {
+        cfg.x = CW_USEDEFAULT ;
+        cfg.y = CW_USEDEFAULT ;
+
+      } else {
+
+        UINT dpiTarget = GetMonitorDpi (hTarget) ;
+
+        cfg.x = LogToPhys (logX, dpiTarget) ;
+        cfg.y = LogToPhys (logY, dpiTarget) ;
+
+        if (logW != (INT) CW_USEDEFAULT)
+          cfg.w = LogToPhys (logW, dpiTarget) ;
+
+        if (logH != (INT) CW_USEDEFAULT)
+          cfg.h = LogToPhys (logH, dpiTarget) ;
+      }
+    }
+
+    // Comptage des slots sauvegardés
+    for (INT i = 0 ; i < MAX_INSTANCES ; i ++) {
+      DWORD size = sizeof (DWORD) ;
+      if (RegQueryValueExW (hKey, (L"Instance" + to_wstring (i) + L"_Index").c_str (), NULL, NULL, NULL, & size) == ERROR_SUCCESS)
+        cfg.totalSaved = i + 1 ;
+    }
+    RegCloseKey (hKey) ;
+    ReleaseRegistryMutex (hRegMutex) ;
+    return cfg ;
+}
+
+static VOID InstanceDelete (INT instanceId) {
 
   ////   if (Debug) LogTrace (__FUNCTION__) ;
 
   HANDLE hRegMutex = AcquireRegistryMutex () ;
+
   HKEY hKey = OpenAppKey (KEY_WRITE) ;
+
   if (hKey) {
     wstring prefix = L"Instance" + to_wstring (instanceId) + L"_" ;
     RegDeleteValueW (hKey, (prefix + L"Index").c_str ()) ;
     RegDeleteValueW (hKey, (prefix + L"X").c_str ()) ;
     RegDeleteValueW (hKey, (prefix + L"Y").c_str ()) ;
+    RegDeleteValueW (hKey, (prefix + L"W").c_str ()) ;
+    RegDeleteValueW (hKey, (prefix + L"H").c_str ()) ;
+    RegDeleteValueW (hKey, (prefix + L"Monitor").c_str ()) ;
     RegCloseKey (hKey) ;
   }
+
   ReleaseRegistryMutex (hRegMutex) ;
-}
-
-static InstanceConfig LoadInstanceConfig (INT instanceId) {
-
-  // Lit la configuration d'une instance depuis le registre
-
-  ////   if (Debug) LogTrace (__FUNCTION__) ;
-
-  InstanceConfig cfg ;
-  HANDLE hRegMutex = AcquireRegistryMutex () ;
-  HKEY hKey = OpenAppKey (KEY_READ) ;
-  if (hKey) {
-    wstring prefix = L"Instance" + to_wstring (instanceId) + L"_" ;
-    cfg.index = (INT) RegReadDword (hKey, prefix + L"Index", 1) ;
-    cfg.x     = (INT) RegReadDword (hKey, prefix + L"X",     (DWORD) CW_USEDEFAULT) ;
-    cfg.y     = (INT) RegReadDword (hKey, prefix + L"Y",     (DWORD) CW_USEDEFAULT) ;
-    RegCloseKey (hKey) ;
-  }
-  ReleaseRegistryMutex (hRegMutex) ;
-  return cfg ;
-}
-
-static INT LoadTotalInstances (VOID) {
-
-  // Compte le nombre total de slots sauvegardés dans le registre
-
-  ////   if (Debug) LogTrace (__FUNCTION__) ;
-
-  HANDLE hRegMutex = AcquireRegistryMutex () ;
-  INT total = 0 ;
-  HKEY hKey = OpenAppKey (KEY_READ) ;
-  if (hKey) {
-    for (INT i = 0 ; i < MAX_INSTANCES ; i ++) {
-      wstring name = L"Instance" + to_wstring (i) + L"_Index" ;
-      DWORD   size = sizeof (DWORD) ;
-      if (RegQueryValueExW (hKey, name.c_str (), NULL, NULL, NULL, & size) == ERROR_SUCCESS)
-        total = i + 1 ;
-    }
-    RegCloseKey (hKey) ;
-  }
-  ReleaseRegistryMutex (hRegMutex) ;
-  return total ;
 }
 
 // LIGNE DE COMMANDE
@@ -1985,17 +2258,23 @@ static INT ParseInstanceArg (VOID) {
 
   ////   if (Debug) LogTrace (__FUNCTION__) ;
 
-  INT      argc = 0 ;
+  INT argc = 0 ;
   LPWSTR * argv = CommandLineToArgvW (GetCommandLineW (), & argc) ;
-  if ( ! argv) return -1 ;
+
+  if ( ! argv)
+    return -1 ;
+
   INT result = -1 ;
+
   for (INT i = 1 ; i < argc - 1 ; i ++) {
     if (lstrcmpiW (argv [i], L"/instance") == 0) {
       result = _wtoi (argv [i + 1]) ;
       break ;
     }
   }
+
   LocalFree (argv) ;
+
   return result ;
 }
 
@@ -2016,52 +2295,76 @@ static VOID LaunchInstance (INT instanceId) {
 // APPUSERMODELID — MINIATURE BARRE DES TÂCHES
 
 static VOID SetAppModelId (INT instanceId) {
+
   // Définit un AppUserModelID unique par instance
+
   wstring appId = L"GraphiqueBourse.Instance." + to_wstring (instanceId) ;
   SetCurrentProcessExplicitAppUserModelID (appId.c_str ()) ;
+
 }
 
 // FONCTIONS UTILITAIRES DE MISE À L'ÉCHELLE
-
-static INT Scale (INT px) {
-  // Convertit des pixels logiques (96 DPI) en pixels physiques selon le DPI courant
-  return MulDiv (px, (INT) g_dpi, 96) ;
-}
 
 static INT PAD (VOID) {
 
   // Marge intérieure standard entre les contrôles (2px logiques)
 
   return Scale (2) ;
+
 }
 
 // Largeur client de la fenêtre
-static INT ClientW (VOID) { return Scale (IMG_W) + 2 * PAD () ; }
-static INT ClientH_Intra (VOID) { return Scale (IMG_H_INTRA) ; }
-static INT ClientH_Duree (VOID) { return Scale (IMG_H_DUREE) ; }
-static INT ClientH_List  (VOID) { return Scale (LIST_H) ; }
+static INT ClientW (VOID) {
+
+  return Scale (IMG_W) + 2 * PAD () ;
+
+}
+
+static INT ClientH_Intra (VOID) {
+
+  return Scale (IMG_H_INTRA) ;
+
+}
+
+static INT ClientH_Duree (VOID) {
+
+  return Scale (IMG_H_DUREE) ;
+
+}
+
+static INT ClientH_List (VOID) {
+
+  return Scale (LIST_H) ;
+
+}
 
 // CHARGEMENT DE CHAÎNES DE RESSOURCES
 
 static wstring LoadIDS (UINT ids) {
+
   WCHAR buf [512] = { 0 } ;
   LoadStringW (GetModuleHandleW (NULL), ids, buf, ARRAYSIZE (buf)) ;
   return buf ;
+
 }
 
 // VISIBILITÉ DES SECTIONS
 
 VOID ShowEffecteurs (BOOL show) {
+
 ////   if (Debug) LogTrace (__FUNCTION__) ;
 
   for (HWND hwnd : g_effecteurs.GetControls ())
     ShowWindow (hwnd, show ? SW_SHOW : SW_HIDE) ;
+
 }
 
 VOID ShowResultats (BOOL show) {
+
 ////   if (Debug) LogTrace (__FUNCTION__) ;
 
   ShowWindow (g_result.lblAll, show ? SW_SHOW : SW_HIDE) ;
+
 }
 
 static VOID ContextMenuEdit (HWND hwnd) {
@@ -2091,39 +2394,44 @@ static VOID ContextMenuEdit (HWND hwnd) {
   GetCursorPos ( & pt) ;
 
   switch (TrackPopupMenu (hCtx, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, pt.x, pt.y, 0, hwnd, NULL)) {
-
-    case 1001 :
+    case 1001 : {
       SendMessageW (hwnd, WM_COPY, 0, 0) ;
       break ;
-
-    case 1002 :
+    }
+    case 1002 : {
       SendMessageW (hwnd, WM_PASTE, 0, 0) ;
       break ;
-
+    }
     case 1003 : {
       SendMessageW (hwnd, EM_SETSEL, 0, -1) ;
       WCHAR className [32] ;
       GetClassNameW (hwnd, className, ARRAYSIZE (className)) ;
+
       if (wcscmp (className, L"RICHEDIT50W") == 0) {
         InvalidateRect (hwnd, NULL, TRUE) ;
         UpdateWindow (hwnd) ;
         SendMessageW (hwnd, EM_HIDESELECTION, FALSE, 0) ;
+
       } else if (wcscmp (className, WC_EDITW) == 0) {
+
         HWND hwndFocus = GetFocus () ;
         SetFocus (hwnd) ;
         RedrawWindow (hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME) ;
         SendMessageW (hwnd, WM_NCPAINT, 0, 0) ;
+
         if (hwndFocus != hwnd && hwndFocus)
           SetFocus (hwndFocus) ;
+
         else if ( ! hwndFocus)
           SetFocus (GetParent (hwnd)) ;
+
       }
       break ;
     }
-
-    case 1004 :
+    case 1004 : {
       SendMessageW (hwnd, WM_CUT, 0, 0) ;
       break ;
+    }
   }
 
   DestroyMenu (hCtx) ;
@@ -2131,51 +2439,62 @@ static VOID ContextMenuEdit (HWND hwnd) {
 
 static VOID ContextMenuIntraday (HWND hwnd) {
 
-  // MENU CONTEXTUEL POUR L'IMAGE INTRADAY (supprimer l'instance)
-
-  // Affiché au clic droit sur l'image intraday.
-  // Séquence de suppression :
-  //   1. g_deletingInstance = TRUE  → WM_DESTROY ne sauvegardera pas la config
-  //   2. Suppression des entrées registre → slot libéré
-  //   3. Fermeture du mutex de vie → slot détecté comme mort par les autres instances
-  //   4. DestroyWindow → WM_DESTROY → PostQuitMessage
-
-  ////   if (Debug) LogTrace (__FUNCTION__) ;
+  // MENU CONTEXTUEL POUR L'IMAGE INTRADAY
+  //   2001 : Supprimer cette instance
+  //   2002 : Fermer toutes les instances
 
   HMENU hCtx = CreatePopupMenu () ;
 
-  AppendMenuW (hCtx, MF_STRING | MF_ENABLED,
-               2001, LoadIDS (IDS_CONTEXT_MENU_SUPPRIMER).c_str ()) ;
+  AppendMenuW (hCtx, MF_STRING | MF_ENABLED, 2001, LoadIDS (IDS_CONTEXT_MENU_SUPPRIMER).c_str ()) ;
+  AppendMenuW (hCtx, MF_STRING | MF_ENABLED, 2002, LoadIDS (IDS_CONTEXT_MENU_FERMER_TOUT).c_str ()) ;
 
   POINT pt = { 0, 0 } ;
-  GetCursorPos ( & pt) ;
+  GetCursorPos (& pt) ;
 
-  INT cmd = TrackPopupMenu (hCtx, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON,
-                             pt.x, pt.y, 0, hwnd, NULL) ;
+  INT cmd = TrackPopupMenu (hCtx, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, pt.x, pt.y, 0, hwnd, NULL) ;
   DestroyMenu (hCtx) ;
 
   if (cmd == 2001) {
-    // Marquer la suppression avant DestroyWindow
+
+    // Suppression de cette instance uniquement
     g_deletingInstance = TRUE ;
+    InstanceDelete (g_instanceId) ;
 
-    // Supprimer les entrées registre — slot libéré pour une future instance
-    DeleteInstanceConfig (g_instanceId) ;
-
-    // Fermer le mutex de vie — signale que ce slot est libre
     if (g_hInstanceMutex) {
       ReleaseMutex (g_hInstanceMutex) ;
       CloseHandle  (g_hInstanceMutex) ;
       g_hInstanceMutex = NULL ;
     }
 
-    // Détruire la fenêtre propriétaire cachée
     if (g_hwndOwner) {
       DestroyWindow (g_hwndOwner) ;
       g_hwndOwner = NULL ;
     }
 
-    // Détruire la fenêtre principale → WM_DESTROY → PostQuitMessage
     DestroyWindow (g_hwnd) ;
+
+  } else if (cmd == 2002) {
+
+    // ── Fermeture de toutes les instances ────────────────────────────────
+    // EnumWindows parcourt toutes les fenêtres top-level du bureau.
+    // Pour chaque fenêtre de classe "GraphiqueBoursier" on poste WM_CLOSE.
+    // On exclut la fenêtre courante : on la ferme en dernier pour que
+    // les autres aient le temps de traiter leur WM_CLOSE proprement.
+
+    EnumWindows ( [] (HWND hWnd, LPARAM lp) -> BOOL {
+      WCHAR cls [64] = {} ;
+      GetClassNameW (hWnd, cls, 64) ;
+
+      if (wcscmp (cls, L"GraphiqueBoursier") == 0 && hWnd != (HWND) lp)
+        PostMessageW (hWnd, WM_CLOSE, 0, 0) ;
+
+      return TRUE ;  // Continuer l'énumération
+
+    }, (LPARAM) g_hwnd) ;
+
+    // Fermer cette instance en dernier
+    PostMessageW (g_hwnd, WM_CLOSE, 0, 0) ;
+
   }
 }
 
@@ -2189,7 +2508,9 @@ static LRESULT CALLBACK EditSubclassProc (HWND hwnd, UINT msg, WPARAM wParam, LP
     ContextMenuEdit (hwnd) ;
     return 0 ;
   }
+
   return DefSubclassProc (hwnd, msg, wParam, lParam) ;
+
 }
 
 static LRESULT CALLBACK IntraSubclassProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
@@ -2202,7 +2523,9 @@ static LRESULT CALLBACK IntraSubclassProc (HWND hwnd, UINT msg, WPARAM wParam, L
     ContextMenuIntraday (hwnd) ;
     return 0 ;
   }
+
   return DefSubclassProc (hwnd, msg, wParam, lParam) ;
+
 }
 
 static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
@@ -2229,8 +2552,11 @@ static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
 
   // Wrapper local : place un contrôle uniquement en mode LAYOUT_PLACE
   auto Place = [&] (HWND h, INT x, INT y, INT w, INT hgt) {
+
     if (mode == LAYOUT_PLACE && h) {
+
       SetWindowPos (h, NULL, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE) ;
+
       if (hFont)
         SendMessageW (h, WM_SETFONT, (WPARAM) hFont, TRUE) ;
     }
@@ -2246,11 +2572,12 @@ static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
   Place (g_hIntraday, pad, posY, cltW - 2 * pad, ClientH_Intra ()) ;
   posY += ClientH_Intra () ;
 
-  BOOL showDuree      = FALSE ;
+  BOOL showDuree = FALSE ;
   BOOL showEffecteurs = FALSE ;
-  BOOL showResultats  = FALSE ;
+  BOOL showResultats = FALSE ;
 
   if (g_state != STATE_COLLAPSED) {
+
     showResultats = (g_state == STATE_EXPANDED) ;
 
     if (g_GraphDureeOuOptions) {
@@ -2259,16 +2586,18 @@ static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
       Place (g_hDuree, pad, posY, cltW - 2 * pad, ClientH_Duree ()) ;
       posY += ClientH_Duree () ;
       posY += pad ;
+
     } else {
+
       //  Section effecteurs
       showEffecteurs = TRUE ;
 
       posY += 2 * pad ;
 
       // Ligne 1 : période / bascule / type de graphe
-      Place (g_effecteurs.comboPeriode, pad,                                   posY, Scale (60), Scale (200)) ;
-      Place (g_effecteurs.btnToggle,    (Scale (60) + (2 * pad)),              posY, Scale (20), Scale (20)) ;
-      Place (g_effecteurs.comboType,    (Scale (60) + Scale (20) + (3 * pad)), posY, Scale (80), Scale (100)) ;
+      Place (g_effecteurs.comboPeriode, pad, posY, Scale (60), Scale (200)) ;
+      Place (g_effecteurs.btnToggle, (Scale (60) + (2 * pad)), posY, Scale (20), Scale (20)) ;
+      Place (g_effecteurs.comboType, (Scale (60) + Scale (20) + (3 * pad)), posY, Scale (80), Scale (100)) ;
       posY += Scale (25) ;
 
       INT xLeft = 5 * pad ;
@@ -2284,17 +2613,18 @@ static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
       // Ligne 4 : labels Nombre / Valeur
       INT nbW  = Scale (48) ;
       INT valW = Scale (58) ;
-      Place (g_effecteurs.lblNombre, xLeft,               posY, nbW,  Scale (15)) ;
+      Place (g_effecteurs.lblNombre, xLeft, posY, nbW,  Scale (15)) ;
       Place (g_effecteurs.lblValeur, (xLeft + nbW + pad), posY, valW, Scale (15)) ;
       posY += Scale (15) ;
 
       // Ligne 5 : champs de saisie + bouton Calcul
-      Place (g_effecteurs.editNombre, xLeft,                            posY, nbW,        Scale (20)) ;
-      Place (g_effecteurs.editValeur, (xLeft + nbW + pad),              posY, valW,       Scale (20)) ;
-      Place (g_effecteurs.btnCalc,    (xLeft + nbW + pad + valW + pad), posY, Scale (39), Scale (20)) ;
+      Place (g_effecteurs.editNombre, xLeft, posY, nbW, Scale (20)) ;
+      Place (g_effecteurs.editValeur, (xLeft + nbW + pad), posY, valW, Scale (20)) ;
+      Place (g_effecteurs.btnCalc, (xLeft + nbW + pad + valW + pad), posY, Scale (39), Scale (20)) ;
       posY += Scale (20) + pad ;
 
       posY += pad ;
+
     }
 
     //  Section résultats (STATE_EXPANDED uniquement)
@@ -2302,13 +2632,14 @@ static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
       Place (g_result.lblAll, pad, posY, (cltW - 2 * pad), 6 * Scale (16)) ;
       posY += 6 * Scale (16) ;
     }
+
   }
 
   // En mode LAYOUT_PLACE : appliquer la visibilité des sections
   if (mode == LAYOUT_PLACE) {
-    ShowWindow     (g_hDuree, showDuree      ? SW_SHOW : SW_HIDE) ;
+    ShowWindow (g_hDuree, showDuree ? SW_SHOW : SW_HIDE) ;
     ShowEffecteurs (showEffecteurs) ;
-    ShowResultats  (showResultats) ;
+    ShowResultats (showResultats) ;
   }
 
   // Retourne la hauteur client exacte — identique en MEASURE et en PLACE
@@ -2320,15 +2651,15 @@ static INT DoLayout (LayoutMode mode, HFONT hFont = NULL) {
 static HBITMAP StretchBitmap (HBITMAP hSrc, INT targetW, INT targetH) {
 ////   if (Debug) LogTrace (__FUNCTION__) ;
 
-  HDC hdcScreen   = GetDC (NULL) ;
-  HDC hdcSrc      = CreateCompatibleDC (hdcScreen) ;
-  HDC hdcDst      = CreateCompatibleDC (hdcScreen) ;
-  HBITMAP hDst    = CreateCompatibleBitmap (hdcScreen, targetW, targetH) ;
+  HDC hdcScreen = GetDC (NULL) ;
+  HDC hdcSrc = CreateCompatibleDC (hdcScreen) ;
+  HDC hdcDst = CreateCompatibleDC (hdcScreen) ;
+  HBITMAP hDst = CreateCompatibleBitmap (hdcScreen, targetW, targetH) ;
   HGDIOBJ hOldSrc = SelectObject (hdcSrc, hSrc) ;
   HGDIOBJ hOldDst = SelectObject (hdcDst, hDst) ;
-  BITMAP bmInfo   = {} ;
+  BITMAP bmInfo = {} ;
   GetObject (hSrc, sizeof (bmInfo), & bmInfo) ;
-  RECT rcDst      = { 0, 0, targetW, targetH } ;
+  RECT rcDst = { 0, 0, targetW, targetH } ;
   HBRUSH hBrushBg = CreateSolidBrush (GetSysColor (COLOR_BTNFACE)) ;
   FillRect (hdcDst, & rcDst, hBrushBg) ;
   DeleteObject (hBrushBg) ;
@@ -2366,19 +2697,20 @@ VOID DownloadAndDisplayImage (const wstring & mnemo, BOOL forDuree) {
   // la redimensionne aux dimensions physiques courantes et l'affecte
   // au contrôle STATIC correspondant via STM_SETIMAGE.
 
-  if (Debug) LogTrace (__FUNCTION__) ;
+  //// if (Debug) LogTrace (__FUNCTION__) ;
 
   const wstring URL_BASE = L"https://fr.advfn.com/p.php?pid=staticchart&s=" ;
 
-  if (mnemo.empty ()) return ;
+  if (mnemo.empty ())
+    return ;
 
   // Paramètres URL :
-  //   p  = période (0=intraday, 1-8=1M à 5Y)
-  //   t  = type de chart (23=intraday, 49=durée)
-  //   dm = type de graphe (0=ligne, 1=area, 2=chandelier, 3=barre)
+  // p  = période (0=intraday, 1-8=1M à 5Y)
+  // t  = type de chart (23=intraday, 49=durée)
+  // dm = type de graphe (0=ligne, 1=area, 2=chandelier, 3=barre)
 
-  INT p  = 0 ;
-  INT t  = 23 ;
+  INT p = 0 ;
+  INT t = 23 ;
   INT dm = 0 ;
 
   if (forDuree) {
@@ -2386,15 +2718,17 @@ VOID DownloadAndDisplayImage (const wstring & mnemo, BOOL forDuree) {
     p = (sel >= 0 && sel < 8) ? sel + 1 : 1 ;
     INT selType = (INT) SendMessageW (g_effecteurs.comboType, CB_GETCURSEL, 0, 0) ;
     dm = (selType >= 0 && selType < 4) ? selType : 2 ;
-    t  = 49 ;
+    t = 49 ;
   }
 
   wstring uri = URL_BASE + mnemo + L"&p=" + to_wstring (p) + L"&t=" + to_wstring (t) + L"&dm=" + to_wstring (dm) ;
-  if (forDuree) uri += L"&vol=0" ;
+  if (forDuree)
+    uri += L"&vol=0" ;
 
   // Téléchargement synchrone dans un IStream
   IStream * pStream = NULL ;
   HRESULT hrDl = URLOpenBlockingStreamW (NULL, uri.c_str (), & pStream, 0, NULL) ;
+
   if (FAILED (hrDl) || ! pStream) {
     if (Debug)
       wprintf (L"Download 0x%08X\n", hrDl) ;
@@ -2410,28 +2744,33 @@ VOID DownloadAndDisplayImage (const wstring & mnemo, BOOL forDuree) {
   // Décodage GDI+
   Bitmap * pBitmap = Bitmap::FromStream (pStream) ;
   pStream->Release () ;
+
   if ( ! pBitmap || pBitmap->GetLastStatus () != Ok) {
 
-    // if (Debug) //  && pBitmap)
-    //   wprintf (L"Bitmap From Stream %d\n", pBitmap->GetLastStatus ()) ;
+    if (Debug) //  && pBitmap)
+      wprintf (L"Bitmap From Stream %d\n", pBitmap->GetLastStatus ()) ;
 
     delete pBitmap ;
     return ;
   }
 
-  HBITMAP * phBmp = forDuree ? & g_hBitmap_Duree    : & g_hBitmap_Intraday ;
-  HWND hCtrl      = forDuree ? g_hDuree              : g_hIntraday ;
+  HBITMAP * phBmp = forDuree ? & g_hBitmap_Duree : & g_hBitmap_Intraday ;
+  HWND hCtrl = forDuree ? g_hDuree : g_hIntraday ;
 
-  if (* phBmp) { DeleteObject (* phBmp) ; * phBmp = NULL ; }
+  if (* phBmp) {
+    DeleteObject (* phBmp) ;
+    * phBmp = NULL ;
+  }
 
   // Conversion GDI+ → HBITMAP avec couleur de fond système
-  HBITMAP  hRaw    = NULL ;
+  HBITMAP hRaw = NULL ;
   COLORREF bgColor = GetSysColor (COLOR_BTNFACE) ;
   Status gdiStatus = pBitmap->GetHBITMAP ( Color (GetRValue (bgColor), GetGValue (bgColor), GetBValue (bgColor)), & hRaw) ;
   delete pBitmap ;
 
   if ( ! hRaw || gdiStatus != Ok) {
-    if (Debug) wprintf (L"Get HBITMAP %d\n", gdiStatus) ;
+    if (Debug)
+      wprintf (L"Get HBITMAP %d\n", gdiStatus) ;
     return ;
   }
 
@@ -2463,6 +2802,7 @@ VOID UpdateLayout (HWND hwnd, PRECT prc = NULL, BOOL refreshResources = FALSE) {
 
   // Mise à jour du DPI courant
   UINT newDpi = GetDpiForWindow (hwnd) ;
+
   if (newDpi != g_dpi) {
     g_dpi = newDpi ;
     refreshResources = TRUE ;
@@ -2470,18 +2810,32 @@ VOID UpdateLayout (HWND hwnd, PRECT prc = NULL, BOOL refreshResources = FALSE) {
 
   // Recréation des ressources DPI-dépendantes
   if (refreshResources) {
-    if (g_hSmallFont) DeleteObject (g_hSmallFont) ;
+
+    if (g_hSmallFont)
+      DeleteObject (g_hSmallFont) ;
+
     g_hSmallFont = CreateFontW (Scale (15), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI") ;
-    if (g_hBitmap_Intraday) { DeleteObject (g_hBitmap_Intraday) ; g_hBitmap_Intraday = NULL ; }
-    if (g_hBitmap_Duree)    { DeleteObject (g_hBitmap_Duree) ;    g_hBitmap_Duree    = NULL ; }
+
+    if (g_hBitmap_Intraday) {
+      DeleteObject (g_hBitmap_Intraday) ;
+      g_hBitmap_Intraday = NULL ;
+    }
+
+    if (g_hBitmap_Duree) {
+      DeleteObject (g_hBitmap_Duree) ;
+      g_hBitmap_Duree = NULL ;
+    }
   }
 
   // Calcul de la hauteur client par DoLayout en mode mesure
   INT clientH = DoLayout (LAYOUT_MEASURE) ;
 
   // Redimensionnement / déplacement de la fenêtre
-  INT wWidth, wHeight ;
+  INT wWidth ;
+  INT wHeight ;
+
   ClientToWindow (ClientW (), clientH, wWidth, wHeight) ;
+
   if (prc) {
     // Position imposée par le système (WM_DPICHANGED fournit la rect cible)
     SetWindowPos (hwnd, NULL, prc->left, prc->top, wWidth, wHeight, SWP_NOZORDER | SWP_NOACTIVATE) ;
@@ -2497,8 +2851,8 @@ VOID UpdateLayout (HWND hwnd, PRECT prc = NULL, BOOL refreshResources = FALSE) {
 
   // Retéléchargement des images si les bitmaps ont été invalidés
   if (refreshResources && ! g_currentMnemo.empty ()) {
-    ////!!!!
-    DownloadAndDisplayImage (g_currentMnemo, FALSE) ;  //// limite le troisieme dl.
+
+    DownloadAndDisplayImage (g_currentMnemo, FALSE) ;
     if (g_state != STATE_COLLAPSED && g_GraphDureeOuOptions)
       DownloadAndDisplayImage (g_currentMnemo, TRUE) ;
   }
@@ -2580,10 +2934,13 @@ VOID ToggleGraphique (HWND hwnd) {
 
   ////   if (Debug) LogTrace (__FUNCTION__) ;
 
-  if (g_currentMnemo.empty ()) return ;
+  if (g_currentMnemo.empty ())
+    return ;
+
   g_state = (g_state == STATE_COLLAPSED) ? STATE_MEDIUM : STATE_COLLAPSED ;
   g_GraphDureeOuOptions = TRUE ;
   UpdateLayout (hwnd, NULL, FALSE) ;
+
   if (g_state == STATE_MEDIUM)
     DownloadAndDisplayImage (g_currentMnemo, TRUE) ;
 }
@@ -2594,9 +2951,12 @@ VOID ToggleDureeView (HWND hwnd) {
 
   ////   if (Debug) LogTrace (__FUNCTION__) ;
 
-  if ((g_state != STATE_MEDIUM && g_state != STATE_EXPANDED) || g_currentMnemo.empty ()) return ;
+  if ((g_state != STATE_MEDIUM && g_state != STATE_EXPANDED) || g_currentMnemo.empty ())
+    return ;
+
   g_GraphDureeOuOptions = ! g_GraphDureeOuOptions ;
   UpdateLayout (hwnd, NULL, FALSE) ;
+
   if (g_GraphDureeOuOptions)
     DownloadAndDisplayImage (g_currentMnemo, TRUE) ;
 }
@@ -2644,7 +3004,9 @@ VOID AfficheResultats (HWND hwnd) {
     MessageBoxW (hwnd, LoadIDS (IDS_MSG_FILL_FIELDS).c_str (), LoadIDS (IDS_MSG_ERROR).c_str (), MB_OK) ;
     return ;
   }
+
   DOUBLE montantOrdre = nbTitres * valUnitaire ;
+
   if (montantOrdre < 50 || montantOrdre >= 150000) {
     MessageBoxW (hwnd, LoadIDS (IDS_MSG_ORDER_LIMITS).c_str (), LoadIDS (IDS_MSG_ERROR).c_str (), MB_OK) ;
     return ;
@@ -2688,18 +3050,23 @@ VOID MasqueResultats (HWND hwnd) {
 
   ////   if (Debug) LogTrace (__FUNCTION__) ;
 
-  if      (g_state == STATE_EXPANDED) g_state = STATE_MEDIUM ;
-  else if (g_state == STATE_MEDIUM)   g_state = STATE_COLLAPSED ;
+  if (g_state == STATE_EXPANDED)
+    g_state = STATE_MEDIUM ;
+
+  else if (g_state == STATE_MEDIUM)
+    g_state = STATE_COLLAPSED ;
+
   UpdateLayout (hwnd, NULL, FALSE) ;
 }
 
 VOID DestroyControls (VOID) {
+
 ////   if (Debug) LogTrace (__FUNCTION__) ;
 
   // Retirer les sous-classements avant destruction des contrôles
-  RemoveWindowSubclass (g_hIntraday,             IntraSubclassProc, 3) ;
-  RemoveWindowSubclass (g_effecteurs.editNombre,  EditSubclassProc,  1) ;
-  RemoveWindowSubclass (g_effecteurs.editValeur,  EditSubclassProc,  2) ;
+  RemoveWindowSubclass (g_hIntraday, IntraSubclassProc, 3) ;
+  RemoveWindowSubclass (g_effecteurs.editNombre, EditSubclassProc, 1) ;
+  RemoveWindowSubclass (g_effecteurs.editValeur, EditSubclassProc, 2) ;
 
   HWND hChild = GetWindow (g_hwnd, GW_CHILD) ;
   while (hChild) {
@@ -2709,7 +3076,7 @@ VOID DestroyControls (VOID) {
   }
   g_hList = g_hIntraday = g_hDuree = NULL ;
   g_effecteurs = {} ;
-  g_result     = {} ;
+  g_result = {} ;
 }
 
 LRESULT CALLBACK WindowProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2746,7 +3113,7 @@ LRESULT CALLBACK WindowProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_MOVE : {
       // Sauvegarder la position dès déplacement (sauf si suppression en cours)
       if ( ! g_deletingInstance)
-        SaveInstanceConfig () ;
+        InstanceSave () ;
       return 0 ;
     }
 
@@ -2764,7 +3131,7 @@ LRESULT CALLBACK WindowProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (hCtrl == g_hList) {
           // Changement d'indice dans la combobox principale
           g_currentIndex = (INT) SendMessageW (g_hList, CB_GETCURSEL, 0, 0) ;
-          SaveInstanceConfig () ; // Sauvegarder immédiatement
+          InstanceSave () ; // Sauvegarder immédiatement
           if (g_currentIndex >= 0 && (UINT) g_currentIndex < MNEMOS.size ()) {
             g_currentMnemo = MNEMOS [g_currentIndex] ;
             if ( ! g_currentMnemo.empty ()) {
@@ -2796,7 +3163,7 @@ LRESULT CALLBACK WindowProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
       // Clic gauche image intraday → expand/collapse
       // Clic droit → géré par IntraSubclassProc (WM_RBUTTONUP)
-      if (id == ID_STATIC_IMAGE_INTRADAY  && notif == STN_DBLCLK)  // double clis sur intraday && notif == STN_DBLCLK)
+      if (id == ID_STATIC_IMAGE_INTRADAY && notif == STN_DBLCLK)  // double clis sur intraday && notif == STN_DBLCLK)
         ToggleGraphique (hwnd) ;
       else if (id == ID_STATIC_IMAGE_DUREE)
         ToggleDureeView (hwnd) ;
@@ -2839,7 +3206,7 @@ LRESULT CALLBACK WindowProc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
       // Fermeture normale : sauvegarder la config
       // Suppression volontaire : config déjà effacée, ne pas réécrire
       if ( ! g_deletingInstance)
-        SaveInstanceConfig () ;
+        InstanceSave () ;
 
       // Fermer le mutex de vie si pas déjà fermé par ContextMenuIntraday
       if (g_hInstanceMutex) {
@@ -2887,24 +3254,10 @@ INT WINAPI wWinMain (HINSTANCE hInst, HINSTANCE, PWSTR, INT nCmdShow) {
     LogTrace (__FUNCTION__) ;
   }
 
-  //  Boucle de messages
-  MSG winMsg = {} ;
-
-  //  Détermination du numéro d'instance
-  INT argInstance = ParseInstanceArg () ;
-
-  if (argInstance >= 0) {
-    g_instanceId = argInstance ;
-    g_isPrimaryInstance = FALSE ;
-  } else {
+  g_instanceId = ParseInstanceArg () ;
+  if (g_instanceId < 0)
     g_instanceId = FindFreeInstanceSlot () ;
-    g_isPrimaryInstance = (g_instanceId == 0) || ! IsInstanceAlive (0) ;
-
-    if (g_instanceId < 0) {
-      MessageBoxW (NULL, LoadIDS (IDS_MAX_ITEM).c_str (), LoadIDS (IDS_WINDOW_TITLE).c_str (), MB_ICONWARNING) ;
-      return 0 ;
-    }
-  }
+  g_isPrimaryInstance = (g_instanceId == 0) || !IsInstanceAlive (0) ;
 
   // Créer le mutex de vie
   g_hInstanceMutex = CreateInstanceMutex (g_instanceId) ;
@@ -2912,101 +3265,76 @@ INT WINAPI wWinMain (HINSTANCE hInst, HINSTANCE, PWSTR, INT nCmdShow) {
   // AppUserModelID unique par instance
   SetAppModelId (g_instanceId) ;
 
-  //  Initialisation du DPI
+  // Initialisation du DPI
   HMODULE hUser32 = GetModuleHandleW (L"user32.dll") ;
   typedef UINT (WINAPI * PFN_GetDpi) () ;
   PFN_GetDpi pfnGetDpi = hUser32 ? (PFN_GetDpi) GetProcAddress (hUser32, "GetDpiForSystem") : NULL ;
-  if (pfnGetDpi) {
-    g_dpi = pfnGetDpi () ;
-  } else {
-    HDC hdcScreen = GetDC (NULL) ;
-    g_dpi = (UINT) GetDeviceCaps (hdcScreen, LOGPIXELSX) ;
-    ReleaseDC (NULL, hdcScreen) ;
-  }
+  g_dpi = pfnGetDpi () ;
+
+  // GDI+
+  GdiplusStartupInput gdipInput ;
+  GdiplusStartup ( & g_gdiplusToken, & gdipInput, NULL) ;
+
+  // Common Controls
+  INITCOMMONCONTROLSEX icex = { sizeof (INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES } ;
+  InitCommonControlsEx ( & icex) ;
 
   // Police initiale
   g_hSmallFont = CreateFontW (Scale (15), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI") ;
 
-  //  Restauration de la configuration de cette instance
-  InstanceConfig cfg = LoadInstanceConfig (g_instanceId) ;
-  g_currentIndex = cfg.index ;
-
-  //  GDI+ et Common Controls
-  INITCOMMONCONTROLSEX icex = { sizeof (INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES } ;
-  InitCommonControlsEx ( & icex) ;
-  GdiplusStartupInput gdipInput ;
-  GdiplusStartup ( & g_gdiplusToken, & gdipInput, NULL) ;
-
-  //  Enregistrement de la classe de fenêtre principale
-  WNDCLASSEXW wc = {} ;
-  wc.cbSize = sizeof (WNDCLASSEXW) ;
-  wc.style = CS_DBLCLKS ;  // ← Le contrôle STATIC ne reçoit WM_LBUTTONDBLCLK
-  wc.lpfnWndProc = WindowProc ;
-  wc.hInstance = hInst ;
-  wc.lpszClassName = L"GraphiqueBoursier" ;
-  wc.hbrBackground = CreateSolidBrush (GetSysColor (COLOR_BTNFACE)) ;
-  wc.hCursor = LoadCursor (NULL, IDC_ARROW) ;
-  wc.hIcon = LoadIconW (hInst, MAKEINTRESOURCEW (IDI_ICON1)) ;
-  wc.hIconSm = LoadIconW (hInst, MAKEINTRESOURCEW (IDI_ICON1)) ;
-  RegisterClassExW ( & wc) ;
-
-  //  Enregistrement de la classe de fenêtre propriétaire
-  WNDCLASSEXW wcOwner = {} ;
-  wcOwner.cbSize = sizeof (WNDCLASSEXW) ;
-  wcOwner.lpfnWndProc = OwnerWndProc ;
-  wcOwner.hInstance = hInst ;
+  // Enregistrement de la classe de fenêtre propriétaire cachée
+  WNDCLASSEXW wcOwner   = {} ;
+  wcOwner.cbSize        = sizeof (WNDCLASSEXW) ;
+  wcOwner.lpfnWndProc   = OwnerWndProc ;
+  wcOwner.hInstance     = hInst ;
   wcOwner.lpszClassName = L"GraphiqueBoursierOwner" ;
   wcOwner.hbrBackground = CreateSolidBrush (GetSysColor (COLOR_BTNFACE)) ;
   RegisterClassExW ( & wcOwner) ;
-
-  //  Fenêtre propriétaire cachée
   g_hwndOwner = CreateWindowExW (0, L"GraphiqueBoursierOwner", L"", WS_OVERLAPPED, 0, 0, 0, 0, NULL, NULL, hInst, NULL) ;
 
-  //  Création de la fenêtre principale à la position sauvegardée
-  INT wWidth, wHeight ;
-  INT initH = DoLayout (LAYOUT_MEASURE) ;
-  ClientToWindow (ClientW (), initH, wWidth, wHeight) ;
-
-  HWND hwnd = CreateWindowExW (WS_EX_CONTEXTHELP, L"GraphiqueBoursier", LoadIDS (IDS_WINDOW_TITLE).c_str (), WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME, cfg.x, cfg.y, wWidth, wHeight, g_hwndOwner, NULL, hInst, NULL) ;
-
-  if ( ! hwnd) {
-    MessageBoxW (NULL, LoadIDS (IDS_MSG_CREATEWINDOW).c_str (), LoadIDS (IDS_MSG_ERROR).c_str (), MB_ICONERROR) ;
-  //  if (Debug)
-  //    FreeConsole () ;
-   // return 0 ;
-  } else {
-
-  ShowWindow  (hwnd, nCmdShow) ;
-  UpdateWindow (hwnd) ;
-
-  //  Instance principale : restaurer toutes les instances sauvegardées non vivantes
-  if (g_isPrimaryInstance) {
-    INT total = LoadTotalInstances () ;
-    for (INT i = 1 ; i < total ; i ++) {
+  // Restauration de la configuration de cette instance
+  InstanceConfig cfg = InstanceLoad (g_instanceId) ;
+  g_currentIndex = cfg.index ;
+  // Création de fenêtre(s) principale(s) à la (aux) position(s) sauvegardée(s).
+  INT wWidth ;
+  INT wHeight ;
+  ClientToWindow (ClientW (), DoLayout (LAYOUT_MEASURE), wWidth, wHeight) ;
+  // Restaurer toutes les instances sauvegardées non vivantes
+  if (g_isPrimaryInstance)
+    for (INT i = 1 ; i < cfg.totalSaved ; i ++)
       if ( ! IsInstanceAlive (i))
         LaunchInstance (i) ;
-    }
-  }
 
-  //  Boucle de messages
-  // MSG winMsg = {} ;
-  while (GetMessageW ( & winMsg, NULL, 0, 0)) {
+  // Classe et fenêtre principale
+  WNDCLASSEXW wc   = {} ;
+  wc.cbSize        = sizeof (WNDCLASSEXW) ;
+  wc.style         = CS_DBLCLKS ;  // ← Le contrôle STATIC ne reçoit WM_LBUTTONDBLCLK
+  wc.lpfnWndProc   = WindowProc ;
+  wc.hInstance     = hInst ;
+  wc.lpszClassName = L"GraphiqueBoursier" ;
+  wc.hbrBackground = CreateSolidBrush (GetSysColor (COLOR_BTNFACE)) ;
+  wc.hCursor       = LoadCursor (NULL, IDC_ARROW) ;
+  wc.hIcon         = LoadIconW (hInst, MAKEINTRESOURCEW (IDI_ICON1)) ;
+  wc.hIconSm       = LoadIconW (hInst, MAKEINTRESOURCEW (IDI_ICON1)) ;
+  RegisterClassExW ( & wc) ;
+  HWND hwnd = CreateWindowExW (WS_EX_CONTEXTHELP, L"GraphiqueBoursier", LoadIDS (IDS_WINDOW_TITLE).c_str (), WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_MINIMIZEBOX & ~WS_THICKFRAME, cfg.x, cfg.y, wWidth, wHeight, g_hwndOwner, NULL, hInst, NULL) ;
+  if ( ! hwnd) {
+    MessageBoxW (NULL, LoadIDS (IDS_MSG_CREATEWINDOW).c_str (), LoadIDS (IDS_MSG_ERROR).c_str (), MB_ICONERROR) ;
+    return 0 ;
+  }
+  ShowWindow  (hwnd, nCmdShow) ;
+  UpdateWindow (hwnd) ;
+  MSG winMsg = {} ;
+  while (GetMessageW ( & winMsg, NULL, 0, 0))
     if ( ! IsDialogMessageW (hwnd, & winMsg)) {
       TranslateMessage ( & winMsg) ;
       DispatchMessageW ( & winMsg) ;
     }
-  }
-
   GdiplusShutdown (g_gdiplusToken) ;
-
-  }
-
   if (Debug)
     FreeConsole () ;
-
   return (INT) winMsg.wParam ;
 }
-
 
 
 /* tu penses que ca peut être vendu ce truc la ?
