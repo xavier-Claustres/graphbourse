@@ -2,9 +2,6 @@ GraphiqueBourse
 Application de bureau Windows native (C++ / Win32) de visualisation de graphiques boursiers en temps quasi réel,
 développée en collaboration avec Claude Sonnet (Anthropic).
 
-Ce projet date de 2007. Son utilité : les données de l'intraday n'ont que quelques secondes de retard.
-
-
 ⚠️ Avertissement — Les graphiques affichés proviennent d'ADVFN. Leurs CGU interdisent l'accès programmatique sans accord écrit préalable. Cette application est destinée à un usage personnel uniquement.
 
 
@@ -34,6 +31,7 @@ ActionEffetDouble clic gauche sur le graphique intradayAfficher / masquer le gra
 
 Diagrammes
 États de la fenêtre
+
 ```mermaid
 stateDiagram-v2
     [*] --> STATE_COLLAPSED : démarrage
@@ -49,6 +47,7 @@ stateDiagram-v2
         Effecteurs --> GrapheDuree : clic graphe durée / btnToggle
     }
 ```
+
 Séquence de démarrage
 ```mermaid
 sequenceDiagram
@@ -76,6 +75,7 @@ sequenceDiagram
         end
     end
 ```
+
 Cycle de rafraîchissement intraday
 ```mermaid
 sequenceDiagram
@@ -96,6 +96,7 @@ sequenceDiagram
     DL->>UI: STM_SETIMAGE
     UI-->>UI: InvalidateRect / UpdateWindow
 ```
+
 Séquence de téléchargement durée
 ```mermaid
 sequenceDiagram
@@ -112,6 +113,7 @@ sequenceDiagram
     URLMon-->>DL: IStream (~5 Ko)
     DL->>UI: STM_SETIMAGE
 ```
+
 Suppression d'une instance
 ```mermaid
 sequenceDiagram
@@ -132,6 +134,7 @@ sequenceDiagram
     Menu->>Win: DestroyWindow → WM_DESTROY
     Win->>Win: PostQuitMessage(0)
 ```
+
 DoLayout — double mode MEASURE / PLACE
 ```mermaid
 flowchart TD
@@ -153,6 +156,7 @@ flowchart TD
     N --> O
     K -- non --> O
 ```
+
 Gestion des instances — coordination par mutex
 ```mermaid
 flowchart TD
@@ -181,6 +185,7 @@ flowchart TD
     MR -- sérialise --> R1
     MR -- sérialise --> R2
 ```
+
 Multi-instances
 Chaque instance est indépendante et peut afficher un indice ou une action différente. Les instances sont identifiées par un numéro de slot (0 à 31) et leur configuration (indice, position) est sauvegardée dans le registre Windows sous :
 HKEY_CURRENT_USER\Software\GraphiqueBourse\Instances
@@ -227,7 +232,7 @@ SDK Windows 10 ou supérieur
 
 	  	Copiez les colonnes E, F.
 
-  Il fait supprimer la virgule finale de chaques colonnes.
+      Il fait supprimer la virgule finale de chaques colonnes.
 
 ce projet date de 2007. Son utilité, les données de l'intraday n'ont que quelques seconde de retard.
 

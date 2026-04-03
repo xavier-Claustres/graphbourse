@@ -38,6 +38,7 @@
 # define IDS_CONTEXT_MENU_COUPER      2002
 # define IDS_CONTEXT_MENU_SELECT_ALL  2003
 # define IDS_CONTEXT_MENU_SUPPRIMER   3000
+# define IDS_CONTEXT_MENU_FERMER_TOUT 3001
 # define IDS_HELP_TITLE               4000
 # define IDS_HELP_L1                  4001
 # define IDS_HELP_L2                  4002
